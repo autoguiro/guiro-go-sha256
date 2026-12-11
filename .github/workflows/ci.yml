@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# The guiro binary and the conformance suite come from the guiro release
+# named in GUIRO_VERSION (contracts.md §11.5); the guiro sources are never
+# needed here.
+env:
+  GUIRO_RELEASES: https://github.com/autoguiro/guiro/releases/download
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        go: ["1.22", stable]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - name: guiro release (binary and conformance suite)
+        run: |
+          v="$(tr -d '[:space:]' < GUIRO_VERSION)"
+          case "$RUNNER_OS" in Linux) os=linux ;; Windows) os=windows ;; macOS) os=macos ;; esac
+          case "$RUNNER_ARCH" in X64) arch=x86_64 ;; ARM64) arch=arm64 ;; esac
+          exe=""; [ "$os" = windows ] && exe=".exe"
+          mkdir -p "$RUNNER_TEMP/guiro"
+          cd "$RUNNER_TEMP/guiro"
+          curl -fsSL -o guiro.gz "$GUIRO_RELEASES/v$v/guiro-$v-$os-$arch.gz"
+          gunzip -c guiro.gz > "guiro$exe" && chmod +x "guiro$exe"
+          curl -fsSL "$GUIRO_RELEASES/v$v/guiro-conformance-$v.tar.gz" | tar -xz
+          echo "GUIRO_BIN=$RUNNER_TEMP/guiro/guiro$exe" >> "$GITHUB_ENV"
+          echo "GUIRO_CONFORMANCE=$RUNNER_TEMP/guiro/guiro-conformance-$v" >> "$GITHUB_ENV"
+      - run: go vet ./...
+      - name: staticcheck
+        if: matrix.go == 'stable'
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: gofmt
+        if: matrix.go == 'stable'
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go test -count=1 ./...
+      - name: race detector
+        if: runner.os == 'Linux'
+        run: go test -count=1 -race ./...
+
+  # A machine with nothing installed: the example downloads guiro itself
+  # (messages on stderr) with the checksum table of the release.
+  fresh-machine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: checksum table matches the release
+        run: go generate ./... && git diff --exit-code checksums_gen.go
+      - name: first run downloads
+        run: go test -count=1 -v ./examples 2>&1 | tee first.log; grep -q "guiro: binary not found" first.log
+      - name: second run takes the cache
+        run: go test -count=1 -v ./examples 2>&1 | tee second.log; ! grep -q "downloading" second.log
